@@ -4,6 +4,10 @@ The queue is plain HTTP polling, not a browser session (verified from the
 official client source, tacit.finance/praxis/browser/flow.js + beat.js):
   POST {API}/join  {name, handle}  -> {token, poll_seconds, state, ahead}
   GET  {API}/slot  X-Ceremony-Token: <token>  every poll_seconds (~10s)
+       — TWO staggered heartbeat threads, because one slow reply must
+       never silence the holder for ~60s (the queue drops a place after
+       ~60s of silence; on Cloady a single /slot reply takes 6-27s,
+       one took ~45s and cost Kenji his spot on 29 Nov)
   POST {API}/claim when state flips to 'claim'/'active' (within 3 min;
         the slot then lasts at most 2h for the contribution step)
 
@@ -173,46 +177,84 @@ def main():
         log("joined as %s, ahead=%s queue=%s poll=%ss" % (
             NAME, j.get("ahead"), j.get("queue"), poll_seconds))
 
-    claimed = False
+    session["token"] = token
+    session["poll_seconds"] = poll_seconds
+    threading.Thread(target=poller, args=(0,), daemon=True).start()
+    threading.Thread(target=poller, args=(7,), daemon=True).start()
     while True:
-        status, j = call("GET", "/slot", token=token, timeout=15)
-        if status == 200:
-            st = j.get("state")
-            state["state"] = st or "in-line"
-            state["position"] = j.get("ahead")
-            state["queue"] = j.get("queue")
-            if st in ("claim", "active") and not claimed:
+        time.sleep(3600)
+
+
+# Shared session state for the twin heartbeat threads.
+session = {"token": None, "poll_seconds": 15, "claimed": False}
+session_lock = threading.Lock()
+
+
+def poll_once():
+    """One heartbeat. Returns the poll interval to sleep afterwards."""
+    with session_lock:
+        token = session["token"]
+        poll_seconds = session["poll_seconds"]
+    status, j = call("GET", "/slot", token=token, timeout=30)
+    if status == 200:
+        st = j.get("state")
+        state["state"] = st or "in-line"
+        state["position"] = j.get("ahead")
+        state["queue"] = j.get("queue")
+        if st in ("claim", "active"):
+            with session_lock:
+                if not session["claimed"]:
+                    session["claimed"] = True
+                    do_claim = True
+                else:
+                    do_claim = False
+            if do_claim:
                 cs, cj = call("POST", "/claim", token=token)
                 if cs == 200:
-                    claimed = True
                     state["claimed_at"] = now()
                     state["state"] = "claimed"
                     log("TURN REACHED — claimed the slot, Sami has up to 2h to contribute")
                 else:
                     log("claim call failed: HTTP %s %s" % (cs, str(cj)[:160]))
-            elif state["position"] is not None:
-                log("poll: state=%s ahead=%s queue=%s" % (state["state"], state["position"], state["queue"]))
-        elif status == 404:
+                    with session_lock:
+                        session["claimed"] = False
+        elif state["position"] is not None:
+            log("poll: state=%s ahead=%s queue=%s" % (state["state"], state["position"], state["queue"]))
+        return poll_seconds
+    elif status == 404:
+        with session_lock:
+            if session["token"] != token:
+                return poll_seconds  # the other thread already rejoined
             log("PLACE LOST (404) — rejoining fresh at the back")
             state["state"] = "lost"
             try:
                 os.remove(TOKEN_FILE)
             except Exception:
                 pass
-            token, poll_seconds, j = join()
-            if token:
-                save_token(token)
-                claimed = False
-                log("rejoined, ahead=%s queue=%s" % (j.get("ahead"), j.get("queue")))
-            else:
-                state["state"] = "join-failed"
-                time.sleep(60)
-                continue
-        else:
-            # 5xx / network blip — coordinator tolerates ~60s of silence,
-            # just retry on the next tick; do not rejoin, do not die
-            log("poll blip: HTTP %s %s" % (status, str(j)[:120]))
-        time.sleep(max(3, poll_seconds))
+            new_token, new_poll, jj = join()
+            if new_token:
+                save_token(new_token)
+                session["token"] = new_token
+                session["poll_seconds"] = new_poll
+                session["claimed"] = False
+                log("rejoined, ahead=%s queue=%s" % (jj.get("ahead"), jj.get("queue")))
+                return new_poll
+            state["state"] = "join-failed"
+            return poll_seconds
+    else:
+        # 5xx / network blip — coordinator tolerates ~60s of silence,
+        # just retry on the next tick; do not rejoin, do not die
+        log("poll blip: HTTP %s %s" % (status, str(j)[:120]))
+        return poll_seconds
+
+
+def poller(offset):
+    """One heartbeat thread; the two threads are staggered so a single
+    slow reply can never leave the holder silent for ~60s."""
+    time.sleep(offset)
+    while True:
+        ps = poll_once()
+        time.sleep(max(3, ps // 2))
 
 
 if __name__ == "__main__":

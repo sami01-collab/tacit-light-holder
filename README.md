@@ -15,6 +15,13 @@ The holder saves its token to `token.json`, so a process restart on the same
 egress IP resumes polling with the same token instead of rejoining at the
 back. If `/slot` answers 404 the place is gone and it joins fresh.
 
+Polling runs on TWO staggered heartbeat threads (29 Nov fix): on Cloady a
+single `/slot` reply takes 6–27s, so one thread only checks in every
+25–40s and a single ~45s stall cost Kenji his spot (60s of silence loses
+the place). Two threads keep a successful check-in landing every ~10s
+even when one reply stalls. The claim and any rejoin are guarded so only
+one thread does them.
+
 The 16 GB RAM / ~1 GB download only matter when the turn comes and the
 contribution itself runs — that step happens on the holder's own machine,
 never here. This service only holds the queue and shouts when the turn comes.
