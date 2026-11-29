@@ -1,0 +1,219 @@
+"""TacitFi Praxis queue holder (Kenji) — lightweight, no browser.
+
+The queue is plain HTTP polling, not a browser session (verified from the
+official client source, tacit.finance/praxis/browser/flow.js + beat.js):
+  POST {API}/join  {name, handle}  -> {token, poll_seconds, state, ahead}
+  GET  {API}/slot  X-Ceremony-Token: <token>  every poll_seconds (~10s)
+  POST {API}/claim when state flips to 'claim'/'active' (within 3 min;
+        the slot then lasts at most 2h for the contribution step)
+
+A place that stops polling for ~60s is given away. The token lives only in
+the coordinator's memory and this process's memory, so we also save it to
+token.json: if this process restarts on the same egress IP, it resumes
+polling with the saved token instead of rejoining at the back. If /slot
+answers 404 the place is gone and we join fresh (back of the queue).
+
+Holding needs no browser, no WASM, ~nothing of CPU/RAM. The 16 GB RAM /
+~1 GB download only matter when the turn comes and the contribution runs —
+that step is Sami's, on his own machine, never here.
+
+Env:
+  API        coordinator base (default the public HTTPS proxy)
+  NAME       queue name (default Kenji)
+  HANDLE     wallet address shown as the handle (default Kenji's wallet)
+  PORT       status HTTP port (default 10000; Cloady sets PORT itself)
+  DATA_DIR   where token.json / state.json live (default alongside this file)
+  DRY_RUN=1  serve the status page without joining (local testing only)
+"""
+import json
+import os
+import threading
+import time
+import urllib.request
+import urllib.error
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+API = os.environ.get("API", "https://tacit-praxis-ceremony.onrender.com/api/c")
+NAME = os.environ.get("NAME", "Kenji")
+HANDLE = os.environ.get("HANDLE", "0xC502DB42F10EdB0Ac8Ae42f6C7EB5f3Eb4dbf715")
+PORT = int(os.environ.get("PORT", "10000"))
+DATA_DIR = os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
+DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
+
+TOKEN_FILE = os.path.join(DATA_DIR, "token.json")
+STATE_FILE = os.path.join(DATA_DIR, "state.json")
+
+state = {
+    "state": "starting", "position": None, "queue": None,
+    "token_saved": False, "claimed_at": None,
+    "updatedAt": None, "log": [],
+}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def log(s):
+    line = now() + " " + s
+    print(line, flush=True)
+    state["log"].append(line)
+    state["log"] = state["log"][-200:]
+    state["updatedAt"] = now()
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f)
+    except Exception:
+        pass
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps(state).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+def serve():
+    HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+
+
+def call(method, path, token=None, body=None, timeout=15):
+    req = urllib.request.Request(API + path, method=method)
+    if token:
+        req.add_header("X-Ceremony-Token", token)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, data=data, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            j = json.loads(e.read() or b"{}")
+        except Exception:
+            j = {}
+        return e.code, j
+    except Exception as e:
+        return 0, {"error": str(e)}
+
+
+def save_token(token):
+    try:
+        with open(TOKEN_FILE, "w") as f:
+            json.dump({"token": token, "saved_at": now()}, f)
+        state["token_saved"] = True
+    except Exception as e:
+        log("could not save token: %s" % e)
+
+
+def load_token():
+    try:
+        with open(TOKEN_FILE) as f:
+            return json.load(f).get("token")
+    except Exception:
+        return None
+
+
+def join():
+    """Join fresh. Returns (token, poll_seconds, first_state) or (None, 10, err)."""
+    for attempt in range(12):
+        status, j = call("POST", "/join", body={"name": NAME, "handle": HANDLE})
+        if status == 200 and j.get("token"):
+            return j["token"], max(3, j.get("poll_seconds") or 10), j
+        err = (j.get("error") or "") if isinstance(j, dict) else ""
+        log("join attempt %d: HTTP %s %s" % (attempt + 1, status, err[:160]))
+        if status == 429 and "already" in err.lower():
+            # this IP already holds a place (old token lost) — it frees up
+            # after ~60s of silence, then a fresh join works
+            time.sleep(75)
+            continue
+        time.sleep(5 * (attempt + 1))
+    return None, 10, {"error": "join failed after retries"}
+
+
+def main():
+    threading.Thread(target=serve, daemon=True).start()
+    log("light holder starting, status on port %d, API %s" % (PORT, API))
+    if DRY_RUN:
+        state["state"] = "dry-run"
+        log("DRY_RUN set — not joining, status server only")
+        while True:
+            time.sleep(3600)
+
+    token = load_token()
+    poll_seconds = 10
+    if token:
+        status, j = call("GET", "/slot", token=token)
+        if status == 200:
+            log("resumed saved token, state=%s ahead=%s" % (j.get("state"), j.get("ahead")))
+            poll_seconds = max(3, j.get("poll_seconds") or 10)
+        else:
+            log("saved token dead (HTTP %s), joining fresh" % status)
+            token = None
+    if not token:
+        token, poll_seconds, j = join()
+        if not token:
+            state["state"] = "join-failed"
+            log("JOIN FAILED — will keep retrying every 60s")
+            while True:
+                time.sleep(60)
+                token, poll_seconds, j = join()
+                if token:
+                    break
+        save_token(token)
+        log("joined as %s, ahead=%s queue=%s poll=%ss" % (
+            NAME, j.get("ahead"), j.get("queue"), poll_seconds))
+
+    claimed = False
+    while True:
+        status, j = call("GET", "/slot", token=token, timeout=15)
+        if status == 200:
+            st = j.get("state")
+            state["state"] = st or "in-line"
+            state["position"] = j.get("ahead")
+            state["queue"] = j.get("queue")
+            if st in ("claim", "active") and not claimed:
+                cs, cj = call("POST", "/claim", token=token)
+                if cs == 200:
+                    claimed = True
+                    state["claimed_at"] = now()
+                    state["state"] = "claimed"
+                    log("TURN REACHED — claimed the slot, Sami has up to 2h to contribute")
+                else:
+                    log("claim call failed: HTTP %s %s" % (cs, str(cj)[:160]))
+            elif state["position"] is not None:
+                log("poll: state=%s ahead=%s queue=%s" % (state["state"], state["position"], state["queue"]))
+        elif status == 404:
+            log("PLACE LOST (404) — rejoining fresh at the back")
+            state["state"] = "lost"
+            try:
+                os.remove(TOKEN_FILE)
+            except Exception:
+                pass
+            token, poll_seconds, j = join()
+            if token:
+                save_token(token)
+                claimed = False
+                log("rejoined, ahead=%s queue=%s" % (j.get("ahead"), j.get("queue")))
+            else:
+                state["state"] = "join-failed"
+                time.sleep(60)
+                continue
+        else:
+            # 5xx / network blip — coordinator tolerates ~60s of silence,
+            # just retry on the next tick; do not rejoin, do not die
+            log("poll blip: HTTP %s %s" % (status, str(j)[:120]))
+        time.sleep(max(3, poll_seconds))
+
+
+if __name__ == "__main__":
+    main()
