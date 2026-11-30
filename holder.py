@@ -8,6 +8,13 @@ official client source, tacit.finance/praxis/browser/flow.js + beat.js):
        never silence the holder for ~60s (the queue drops a place after
        ~60s of silence; on Cloady a single /slot reply takes 6-27s,
        one took ~45s and cost Kenji his spot on 29 Nov)
+  v2 (30 Nov): on ANY failed poll, an immediate retry storm — a fresh
+       attempt every ~2s for up to ~50s, alternating the HTTPS proxy and
+       the direct coordinator (plain HTTP, no TLS to break), each attempt
+       capped at 8s. A transient TLS/proxy break must no longer stretch
+       into a ~60s silence (Ethan lost his 98-ahead spot to two SSL EOF
+       blips on 30 Nov 07:32 WAT). A 404 from the primary still means the
+       place is gone; a 404 from the fallback never triggers a rejoin.
   POST {API}/claim when state flips to 'claim'/'active' (within 3 min;
         the slot then lasts at most 2h for the contribution step)
 
@@ -39,6 +46,10 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 API = os.environ.get("API", "https://tacit-praxis-ceremony.onrender.com/api/c")
+# Fallback coordinator: the coordinator's own IP, plain HTTP — no TLS to
+# break, no proxy hop. Only used inside the retry storm (v2), and only a
+# 200 from it counts as a live poll; a 404 from it never triggers a rejoin.
+DIRECT_API = os.environ.get("DIRECT_API", "http://143.55.45.86:53874/api/c")
 NAME = os.environ.get("NAME", "Kenji")
 HANDLE = os.environ.get("HANDLE", "0xC502DB42F10EdB0Ac8Ae42f6C7EB5f3Eb4dbf715")
 PORT = int(os.environ.get("PORT", "10000"))
@@ -89,8 +100,8 @@ def serve():
     HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
 
-def call(method, path, token=None, body=None, timeout=15):
-    req = urllib.request.Request(API + path, method=method)
+def call(method, path, token=None, body=None, timeout=15, api_base=None):
+    req = urllib.request.Request((api_base or API) + path, method=method)
     if token:
         req.add_header("X-Ceremony-Token", token)
     data = None
@@ -190,12 +201,53 @@ session = {"token": None, "poll_seconds": 15, "claimed": False}
 session_lock = threading.Lock()
 
 
+def slot_poll(token):
+    """GET /slot with a retry storm on failure. Returns (status, json).
+
+    v2 (30 Nov): the old code waited for the next ~7s tick after any failed
+    poll, so a ~60s TLS/proxy break killed the place (Ethan, 07:32 WAT 30 Nov
+    — two SSL EOF blips, then a 404). Now a failed poll triggers an immediate
+    storm: a fresh attempt every ~2s for up to ~50s, alternating the HTTPS
+    proxy and the direct coordinator (plain HTTP, no TLS to break), each
+    attempt capped at 8s so a hung handshake cannot eat the whole window.
+    A 200 anywhere in the storm is a live poll. A 404 from the PRIMARY means
+    the place is gone; a 404 from the fallback is only a failed attempt and
+    never triggers a rejoin (the fallback might serve different state).
+    If the storm exhausts, the caller falls back to the normal tick rhythm
+    and the other thread keeps storming on its own ticks."""
+    status, j = call("GET", "/slot", token=token, timeout=30)
+    if status in (200, 404):
+        return status, j
+    t0 = time.time()
+    log("poll failing (HTTP %s) — retry storm" % status)
+    attempt = 0
+    last = (status, j)
+    while time.time() - t0 < 50:
+        attempt += 1
+        use_direct = (attempt % 2 == 1)
+        s, jj = call("GET", "/slot", token=token, timeout=8,
+                     api_base=DIRECT_API if use_direct else API)
+        if s == 200:
+            log("poll recovered after %.0fs via %s" % (
+                time.time() - t0, "direct" if use_direct else "primary"))
+            return s, jj
+        if s == 404 and not use_direct:
+            return s, jj  # primary says the place is gone
+        if s == 404 and use_direct:
+            log("fallback 404 (ignored for rejoin)")
+        last = (s, jj)
+        time.sleep(2)
+    log("retry storm exhausted after %.0fs, last HTTP %s" % (
+        time.time() - t0, last[0]))
+    return last
+
+
 def poll_once():
     """One heartbeat. Returns the poll interval to sleep afterwards."""
     with session_lock:
         token = session["token"]
         poll_seconds = session["poll_seconds"]
-    status, j = call("GET", "/slot", token=token, timeout=30)
+    status, j = slot_poll(token)
     if status == 200:
         st = j.get("state")
         state["state"] = st or "in-line"
