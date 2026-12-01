@@ -13,7 +13,12 @@ The queue protocol (from the official client at `tacit.finance/praxis/`):
 
 The holder saves its token to `token.json`, so a process restart on the same
 egress IP resumes polling with the same token instead of rejoining at the
-back. If `/slot` answers 404 the place is gone and it joins fresh.
+back. If `/slot` answers 404 while still waiting, the place is gone and it
+joins fresh. If `/slot` answers 404 after a claim, it keeps the token and
+keeps polling — a single 404 must not throw away a claimed slot (1 Dec 2026:
+that cost Ethan, Noah and Kenji their turns) — and rejoins only if 404s
+persist for 5 minutes (`CLAIMED_404_GRACE`). `token.json` is never deleted
+before a fresh join succeeds.
 
 Polling runs on TWO staggered heartbeat threads (29 Nov fix): on Cloady a
 single `/slot` reply takes 6–27s, so one thread only checks in every

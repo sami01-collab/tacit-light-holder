@@ -15,7 +15,14 @@ A place that stops polling for ~60s is given away. The token lives only in
 the coordinator's memory and this process's memory, so we also save it to
 token.json: if this process restarts on the same egress IP, it resumes
 polling with the saved token instead of rejoining at the back. If /slot
-answers 404 the place is gone and we join fresh (back of the queue).
+answers 404 while still waiting the place is gone and we join fresh (back
+of the queue). If /slot answers 404 AFTER a claim, we do NOT throw the
+slot away on one 404: the token is kept and polling continues, and we
+rejoin only if 404s persist for CLAIMED_404_GRACE seconds (1 Dec 2026
+fix — Ethan, Noah and Kenji each lost a claimed turn because a single 404
+minutes after the claim deleted the only token copy while the slot was
+still good for ~2h). token.json is never deleted before a fresh join has
+succeeded; a new token overwrites it only on success.
 
 Holding needs no browser, no WASM, ~nothing of CPU/RAM. The 16 GB RAM /
 ~1 GB download only matter when the turn comes and the contribution runs —
@@ -186,7 +193,16 @@ def main():
 
 
 # Shared session state for the twin heartbeat threads.
-session = {"token": None, "poll_seconds": 15, "claimed": False}
+session = {"token": None, "poll_seconds": 15, "claimed": False,
+           "claimed_404_since": None}
+
+# After a claim, a single 404 must not throw the slot away (see the
+# module docstring): rejoin only if 404s persist for this long. 300s is
+# well inside the slot's ~2h life, covers the observed coordinator blips
+# (the 29 Nov outage was ~66s of silence, the 30 Nov one ~5 min of 502s),
+# and costs only a few queue spots on a genuinely dead slot. Env override
+# exists so the stub test can use a short grace (CLAIMED_404_GRACE=20).
+CLAIMED_404_GRACE = int(os.environ.get("CLAIMED_404_GRACE", "300"))
 session_lock = threading.Lock()
 
 
@@ -197,6 +213,10 @@ def poll_once():
         poll_seconds = session["poll_seconds"]
     status, j = call("GET", "/slot", token=token, timeout=30)
     if status == 200:
+        with session_lock:
+            # A live poll clears any claimed-404 grace countdown.
+            session["claimed_404_since"] = None
+        state.pop("claimed_404s", None)
         st = j.get("state")
         state["state"] = st or "in-line"
         state["position"] = j.get("ahead")
@@ -225,18 +245,41 @@ def poll_once():
         with session_lock:
             if session["token"] != token:
                 return poll_seconds  # the other thread already rejoined
+            if session.get("claimed"):
+                # Claimed slot: one 404 must NOT delete the token and
+                # rejoin (1 Dec 2026 — that threw away three claimed
+                # turns). Keep polling with the same token; rejoin only
+                # if 404s persist for CLAIMED_404_GRACE seconds.
+                since = session.get("claimed_404_since")
+                if since is None:
+                    session["claimed_404_since"] = time.time()
+                    state["claimed_404s"] = 1
+                    log("404 while CLAIMED — keeping token, grace %ds "
+                        "(slot good ~2h)" % CLAIMED_404_GRACE)
+                    return poll_seconds
+                state["claimed_404s"] = state.get("claimed_404s", 0) + 1
+                if time.time() - since < CLAIMED_404_GRACE:
+                    log("404 while CLAIMED persists %.0fs/%ds — keeping "
+                        "token" % (time.time() - since, CLAIMED_404_GRACE))
+                    return poll_seconds
+                log("404 while CLAIMED sustained %.0fs — place really "
+                    "gone, rejoining" % (time.time() - since))
+                session["claimed_404_since"] = None
+                state.pop("claimed_404s", None)
+            # Rejoin path (waiting, or claimed with sustained 404s).
+            # token.json is NOT deleted first: save_token() overwrites it
+            # only after a fresh join succeeds, so a failed join (or a
+            # restart mid-rejoin) can still resume with the old token.
             log("PLACE LOST (404) — rejoining fresh at the back")
             state["state"] = "lost"
-            try:
-                os.remove(TOKEN_FILE)
-            except Exception:
-                pass
             new_token, new_poll, jj = join()
             if new_token:
                 save_token(new_token)
                 session["token"] = new_token
                 session["poll_seconds"] = new_poll
                 session["claimed"] = False
+                session["claimed_404_since"] = None
+                state.pop("claimed_404s", None)
                 log("rejoined, ahead=%s queue=%s" % (jj.get("ahead"), jj.get("queue")))
                 return new_poll
             state["state"] = "join-failed"
